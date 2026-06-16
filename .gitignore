@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.pyo
+*.tmp
+*.log
+*.mp4
+*.mp3
+*.srt
+*.wav
+.venv/
+.tools/
+work/
+outputs/
