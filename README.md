@@ -7,6 +7,7 @@
 ## 功能
 
 - 螢幕錄影輸出 `.mp4`
+- 直接錄下電腦播放的聲音（瀏覽器影片、播放器等），不需安裝虛擬音訊線
 - 可另外匯出 `.mp3`
 - 可用 `faster-whisper` 或 `openai-whisper` 產生 `.srt` 字幕
 - 畫質可選 480p、720p、1080p、最佳畫質（原始解析度）
@@ -24,6 +25,7 @@
 | 檔案 | 用途 |
 | --- | --- |
 | `windows_course_recorder.py` | 主程式 |
+| `windows_loopback.py` | 擷取電腦播放的聲音（WASAPI loopback） |
 | `run_course_recorder.bat` | 建議啟動方式 |
 | `scripts/install_windows.ps1` | 在新 Windows 電腦安裝 FFmpeg 與 Whisper 套件 |
 | `scripts/check_environment.ps1` | 檢查 FFmpeg、Python、Whisper 是否可用 |
@@ -71,28 +73,17 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1
 
 「最佳畫質」不縮放畫面，以 30fps、H.264 CRF 17 編碼。檔案大小隨畫面內容變動，介面上的數字只是粗估，請預留足夠的磁碟空間。
 
-最佳音質提高的是編碼位元率，實際效果仍取決於音訊來源；用麥克風收錄喇叭聲音，不會因此變成原音。
+最佳音質提高的是編碼位元率，實際效果仍取決於影片原本的音質。
 
 ## 系統音訊錄製
 
-如果音訊來源只能看到「麥克風」，代表 Windows 沒有把「系統播放聲音」暴露成可錄音裝置。這不是 Python UI 的主要問題。
+「音訊來源」預設為 **電腦播放的聲音**，會直接擷取 Windows 預設播放裝置（喇叭或耳機）的聲音，包含瀏覽器中播放的影片。不需要啟用立體聲混音，也不需要 VB-CABLE。
 
-可使用以下其中一種方式：
-
-1. 啟用 Windows/Realtek 的 `立體聲混音 / Stereo Mix`
-   - 按 `Win + R`
-   - 輸入 `mmsys.cpl`
-   - 到「錄製」分頁
-   - 在空白處右鍵，勾選「顯示停用的裝置」
-   - 若看到「立體聲混音 / Stereo Mix」，啟用它
-   - 回到錄影工具按「重新偵測」
-
-2. 使用虛擬音訊線
-   - 例如 VB-CABLE 或 VoiceMeeter
-   - 將瀏覽器或系統聲音輸出到虛擬音訊裝置
-   - 在錄影工具內選擇對應的虛擬錄音來源
-
-目前工具使用 FFmpeg DirectShow 擷取音訊，因此 UI 只能列出 Windows/DirectShow 實際提供的錄音來源。
+- 所有正在播放的聲音都會被錄下，包含通知音效；錄影時建議開啟「勿擾」模式。
+- 影片或瀏覽器分頁不可靜音。
+- 若在 Windows「音量混音程式」中，把瀏覽器指定到非預設的播放裝置，會錄不到聲音。
+- 錄製途中切換預設播放裝置時，會自動改錄新裝置，切換瞬間可能有短暫靜音。
+- 此選項不會錄到麥克風；若要錄麥克風，請在「音訊來源」改選麥克風。
 
 ## 字幕模型
 
@@ -147,9 +138,11 @@ python -m pip install --upgrade --target "$env:USERPROFILE\Documents\Codex\tools
 
 存在。
 
-### 只能錄到麥克風
+### 錄到的影片沒有聲音
 
-請參考「系統音訊錄製」章節。必須讓 Windows 提供 Stereo Mix 或虛擬音訊來源，工具才錄得到串流影片的播放聲音。
+1. 確認「音訊來源」是「電腦播放的聲音」，而不是麥克風。
+2. 確認影片與瀏覽器分頁沒有靜音，且自己聽得到聲音。
+3. 查看日誌：若整段都沒有偵測到聲音，錄製結束時會顯示提醒。
 
 ### 產生字幕很慢
 

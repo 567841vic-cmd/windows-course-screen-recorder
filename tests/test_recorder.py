@@ -7,6 +7,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import windows_course_recorder as rec  # noqa: E402
+import windows_loopback as loop  # noqa: E402
 
 NOW = datetime(2026, 1, 1, 12, 0, 0)
 
@@ -58,6 +59,39 @@ class CommandTests(unittest.TestCase):
         cmd = self.build(device="")
         self.assertIn("-an", cmd)
         self.assertNotIn("dshow", cmd)
+
+
+class SystemAudioTests(unittest.TestCase):
+    def test_command_uses_loopback_instead_of_dshow(self):
+        cmd = rec.build_record_command(
+            "ffmpeg", "720p", "高音質（192k）", rec.SYSTEM_AUDIO_LABEL, 0, Path("o.mp4"),
+            ["-f", "f32le", "-i", "tcp://127.0.0.1:1"],
+        )  # fmt: skip
+        self.assertIn("tcp://127.0.0.1:1", cmd)
+        self.assertNotIn("dshow", cmd)
+        self.assertIn("1:a:0", cmd)
+
+    def test_parse_input_start(self):
+        line = "Duration: N/A, start: 1798298659.942855, bitrate: 2211852 kb/s"
+        self.assertAlmostEqual(rec.parse_input_start(line), 1798298659.942855, places=5)
+        self.assertIsNone(rec.parse_input_start("Duration: N/A, start: 0.000000, bitrate: 1 kb/s"))
+
+    def test_timeline_fills_silence(self):
+        timeline = loop.Timeline(100.0)
+        data = b"\x01" * (480 * loop.FRAME_BYTES)
+        out = timeline.add(101.0, data)
+        self.assertEqual(len(out), (loop.RATE + 480) * loop.FRAME_BYTES)
+        self.assertEqual(out[-len(data):], data)
+        self.assertEqual(out.strip(b"\0"), data)
+
+    def test_timeline_ignores_jitter_and_trims_overlap(self):
+        timeline = loop.Timeline(0.0)
+        second = bytes(loop.RATE * loop.FRAME_BYTES)
+        timeline.add(0.0, second)
+        self.assertEqual(len(timeline.add(1.01, second)), len(second))
+        timeline.add(1.5, second)  # 重疊 0.5 秒
+        self.assertEqual(timeline.frames, round(2.5 * loop.RATE))
+        self.assertEqual(timeline.fill_until(2.0), b"")
 
 
 class ShutdownTests(unittest.TestCase):

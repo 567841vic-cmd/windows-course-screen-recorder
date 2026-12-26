@@ -11,9 +11,8 @@ Windows 網路課程螢幕錄製工具
    pip install openai-whisper
 
 音訊來源：
-- 本工具透過 FFmpeg DirectShow 錄音。
-- 若要錄製電腦播放聲音，通常需在 Windows 啟用「立體聲混音 / Stereo Mix」、
-  使用虛擬音訊裝置，或選擇可擷取系統聲音的裝置。
+- 預設以 WASAPI loopback 直接擷取電腦正在播放的聲音（含瀏覽器影片）。
+- 也可選擇麥克風等錄音裝置，透過 FFmpeg DirectShow 錄音。
 
 請只錄製你有權保存或備份的課程內容。
 """
@@ -36,9 +35,12 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from datetime import datetime, timedelta
 
+from windows_loopback import SystemAudioStream
+
 
 APP_TITLE = "Windows 課程串流螢幕錄製工具"
 NO_AUDIO_LABEL = "不錄音 / 無音訊"
+SYSTEM_AUDIO_LABEL = "電腦播放的聲音（瀏覽器、播放器等）"
 
 BEST_QUALITY = "最佳畫質（原始解析度）"
 
@@ -200,11 +202,14 @@ def build_record_command(
     audio_device: str,
     duration_seconds: int,
     output_path: Path,
+    system_audio_args: list[str] | None = None,
 ) -> list[str]:
     preset = QUALITY_PRESETS[quality]
     cmd = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "info"]
     cmd += ["-thread_queue_size", "1024", "-f", "gdigrab", "-framerate", "30", "-i", "desktop"]
-    if audio_device:
+    if system_audio_args:
+        cmd += ["-thread_queue_size", "1024", *system_audio_args]
+    elif audio_device:
         cmd += ["-thread_queue_size", "1024", "-f", "dshow", "-i", f"audio={audio_device}"]
 
     cmd += ["-map", "0:v:0"]
@@ -236,6 +241,12 @@ def build_record_command(
     # 不使用 +faststart：它會在停止時重寫整個檔案，長時間錄影會拖慢收尾。
     cmd.append(str(output_path))
     return cmd
+
+
+def parse_input_start(line: str) -> float | None:
+    """從 FFmpeg 的「Duration: N/A, start: 1798298659.94」取得第一格畫面的時間。"""
+    match = re.search(r"Duration:.*\bstart: (\d{9,}\.\d+)", line)
+    return float(match.group(1)) if match else None
 
 
 def shutdown_windows() -> None:
@@ -381,6 +392,7 @@ class RecorderApp:
         self.ffmpeg_log: list[str] = []
 
         self.proc: subprocess.Popen[str] | None = None
+        self.system_audio: SystemAudioStream | None = None
         self.recording = False
         self.waiting_schedule = False
         self.stop_requested = False
@@ -406,7 +418,7 @@ class RecorderApp:
         self.mp4_var = tk.BooleanVar(value=True)
         self.mp3_var = tk.BooleanVar(value=False)
         self.srt_var = tk.BooleanVar(value=False)
-        self.audio_var = tk.StringVar(value=NO_AUDIO_LABEL)
+        self.audio_var = tk.StringVar(value=SYSTEM_AUDIO_LABEL)
         self.start_time_var = tk.StringVar(value="")
         self.end_time_var = tk.StringVar(value="")
         self.minimize_var = tk.BooleanVar(value=True)
@@ -595,13 +607,12 @@ class RecorderApp:
 
     def _refresh_audio_devices(self, silent: bool = False) -> None:
         if not self.ffmpeg_path:
-            self.audio_combo["values"] = [NO_AUDIO_LABEL]
-            self.audio_var.set(NO_AUDIO_LABEL)
+            self.audio_combo["values"] = [SYSTEM_AUDIO_LABEL, NO_AUDIO_LABEL]
             if not silent:
                 messagebox.showerror("FFmpeg", "找不到 ffmpeg.exe。請安裝 FFmpeg 並加入 PATH。")
             return
 
-        devices = [NO_AUDIO_LABEL]
+        devices = [SYSTEM_AUDIO_LABEL, NO_AUDIO_LABEL]
         try:
             cmd = [
                 self.ffmpeg_path,
@@ -633,14 +644,13 @@ class RecorderApp:
             devices.extend(found)
             self.audio_combo["values"] = devices
             if self.audio_var.get() not in devices:
-                self.audio_var.set(found[0] if found else NO_AUDIO_LABEL)
+                self.audio_var.set(SYSTEM_AUDIO_LABEL)
             if found:
-                self._log(f"偵測到音訊來源：{', '.join(found)}")
+                self._log(f"偵測到錄音裝置：{', '.join(found)}")
             elif not silent:
                 self._log("未偵測到 DirectShow 音訊來源，可手動輸入 FFmpeg 可用的音訊裝置名稱。")
         except Exception as exc:
             self.audio_combo["values"] = devices
-            self.audio_var.set(NO_AUDIO_LABEL)
             if not silent:
                 messagebox.showerror("音訊偵測失敗", str(exc))
 
@@ -904,6 +914,16 @@ class RecorderApp:
             self.filename_var.set(config["base"])
 
         self.ffmpeg_log = []
+        self.system_audio = None
+        if config["audio_device"] == SYSTEM_AUDIO_LABEL:
+            stream = SystemAudioStream(self._log)
+            try:
+                stream.start()
+            except Exception as exc:
+                self._abort_start(f"無法擷取電腦播放的聲音：{exc}")
+                return
+            self.system_audio = stream
+
         cmd = build_record_command(
             self.ffmpeg_path,
             config["quality"],
@@ -911,6 +931,7 @@ class RecorderApp:
             config["audio_device"],
             config["duration_seconds"],
             config["recording_mp4_path"],
+            self.system_audio.input_args() if self.system_audio else None,
         )
 
         try:
@@ -925,6 +946,8 @@ class RecorderApp:
                 creationflags=CREATE_NO_WINDOW,
             )
         except Exception as exc:
+            if self.system_audio:
+                self.system_audio.stop()
             self._abort_start(str(exc))
             return
 
@@ -953,11 +976,16 @@ class RecorderApp:
 
     def _drain_ffmpeg_log(self) -> None:
         proc = self.proc
+        system_audio = self.system_audio
         if not proc or not proc.stderr:
             return
         try:
             for line in proc.stderr:
                 line = line.strip()
+                if system_audio:
+                    video_start = parse_input_start(line)
+                    if video_start is not None:
+                        system_audio.set_video_start(video_start)
                 if line:
                     self.ffmpeg_log.append(line)
                     if len(self.ffmpeg_log) > 300:
@@ -976,6 +1004,11 @@ class RecorderApp:
 
     def _recording_process_finished(self, returncode: int) -> None:
         was_recording = self.recording
+        if self.system_audio:
+            self.system_audio.stop()
+            if returncode == 0 and not self.system_audio.heard_sound:
+                self._log("提醒：錄製期間沒有偵測到任何播放聲音，請確認影片未靜音。")
+            self.system_audio = None
         self.recording = False
         self.proc = None
         self.start_button.configure(state="disabled")
