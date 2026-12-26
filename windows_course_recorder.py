@@ -35,12 +35,14 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from datetime import datetime, timedelta
 
-from windows_loopback import SystemAudioStream
+from windows_loopback import SystemAudioStream, list_output_devices
 
 
 APP_TITLE = "Windows 課程串流螢幕錄製工具"
 NO_AUDIO_LABEL = "不錄音 / 無音訊"
-SYSTEM_AUDIO_LABEL = "電腦播放的聲音（瀏覽器、播放器等）"
+SYSTEM_AUDIO_LABEL = "電腦播放的聲音（建議，自動跟隨目前的喇叭或耳機）"
+OUTPUT_LABEL_PREFIX = "電腦播放的聲音："
+MICROPHONE_LABEL_PREFIX = "麥克風（只錄外部聲音）："
 
 BEST_QUALITY = "最佳畫質（原始解析度）"
 
@@ -207,13 +209,14 @@ def build_record_command(
     preset = QUALITY_PRESETS[quality]
     cmd = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "info"]
     cmd += ["-thread_queue_size", "1024", "-f", "gdigrab", "-framerate", "30", "-i", "desktop"]
+    has_audio = bool(system_audio_args or audio_device)
     if system_audio_args:
         cmd += ["-thread_queue_size", "1024", *system_audio_args]
     elif audio_device:
         cmd += ["-thread_queue_size", "1024", "-f", "dshow", "-i", f"audio={audio_device}"]
 
     cmd += ["-map", "0:v:0"]
-    if audio_device:
+    if has_audio:
         cmd += ["-map", "1:a:0"]
 
     if preset["height"] is None:
@@ -230,7 +233,7 @@ def build_record_command(
         cmd += ["-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.25)}k", "-bufsize", f"{kbps * 2}k"]
     cmd += ["-pix_fmt", "yuv420p"]
 
-    if audio_device:
+    if has_audio:
         kbps = AUDIO_PRESETS[audio_quality]["kbps"]
         cmd += ["-c:a", "aac", "-b:a", f"{kbps}k", "-ar", "48000", "-ac", "2"]
     else:
@@ -241,6 +244,24 @@ def build_record_command(
     # 不使用 +faststart：它會在停止時重寫整個檔案，長時間錄影會拖慢收尾。
     cmd.append(str(output_path))
     return cmd
+
+
+def build_audio_sources(
+    outputs: list[tuple[str, str]], microphones: list[str]
+) -> dict[str, tuple[str, str]]:
+    """建立「選單文字 → (種類, 裝置)」對照，明確區分播放聲音與麥克風。"""
+    sources = {SYSTEM_AUDIO_LABEL: ("system", "")}
+    for name, device_id in outputs:
+        label = OUTPUT_LABEL_PREFIX + (name or "未命名裝置")
+        number = 2
+        while label in sources:
+            label = f"{OUTPUT_LABEL_PREFIX}{name or '未命名裝置'} #{number}"
+            number += 1
+        sources[label] = ("system", device_id)
+    for name in microphones:
+        sources[MICROPHONE_LABEL_PREFIX + name] = ("microphone", name)
+    sources[NO_AUDIO_LABEL] = ("none", "")
+    return sources
 
 
 def parse_input_start(line: str) -> float | None:
@@ -393,6 +414,7 @@ class RecorderApp:
 
         self.proc: subprocess.Popen[str] | None = None
         self.system_audio: SystemAudioStream | None = None
+        self.audio_sources = build_audio_sources([], [])
         self.recording = False
         self.waiting_schedule = False
         self.stop_requested = False
@@ -497,7 +519,9 @@ class RecorderApp:
             ).pack(side="left", padx=8)
 
         ttk.Label(record_frame, text="音訊來源").grid(row=1, column=0, sticky="w", padx=8, pady=6)
-        self.audio_combo = ttk.Combobox(record_frame, textvariable=self.audio_var, state="normal")
+        self.audio_combo = ttk.Combobox(record_frame, textvariable=self.audio_var, state="readonly")
+        # 避免滑鼠滾輪經過時不小心改到音訊來源。
+        self.audio_combo.bind("<MouseWheel>", lambda _event: "break")
         self.audio_combo.grid(row=1, column=1, sticky="ew", padx=8, pady=6)
         ttk.Button(record_frame, text="重新偵測", command=self._refresh_audio_devices).grid(
             row=1, column=2, sticky="e", padx=8, pady=6
@@ -607,12 +631,18 @@ class RecorderApp:
 
     def _refresh_audio_devices(self, silent: bool = False) -> None:
         if not self.ffmpeg_path:
-            self.audio_combo["values"] = [SYSTEM_AUDIO_LABEL, NO_AUDIO_LABEL]
+            self._set_audio_sources([], [])
             if not silent:
                 messagebox.showerror("FFmpeg", "找不到 ffmpeg.exe。請安裝 FFmpeg 並加入 PATH。")
             return
 
-        devices = [SYSTEM_AUDIO_LABEL, NO_AUDIO_LABEL]
+        outputs: list[tuple[str, str]] = []
+        found: list[str] = []
+        try:
+            outputs = list_output_devices()
+            self._log("偵測到播放裝置：" + ("、".join(name for name, _id in outputs) or "無"))
+        except Exception as exc:
+            self._log(f"無法列出播放裝置：{exc}")
         try:
             cmd = [
                 self.ffmpeg_path,
@@ -634,25 +664,23 @@ class RecorderApp:
                 creationflags=CREATE_NO_WINDOW,
             )
             output = (proc.stdout or "") + "\n" + (proc.stderr or "")
-            found: list[str] = []
             for line in output.splitlines():
                 match = re.search(r'"(.+?)"\s+\(audio\)', line)
                 if match:
                     name = match.group(1).strip()
                     if name and name not in found:
                         found.append(name)
-            devices.extend(found)
-            self.audio_combo["values"] = devices
-            if self.audio_var.get() not in devices:
-                self.audio_var.set(SYSTEM_AUDIO_LABEL)
-            if found:
-                self._log(f"偵測到錄音裝置：{', '.join(found)}")
-            elif not silent:
-                self._log("未偵測到 DirectShow 音訊來源，可手動輸入 FFmpeg 可用的音訊裝置名稱。")
+            self._log("偵測到麥克風：" + ("、".join(found) or "無"))
         except Exception as exc:
-            self.audio_combo["values"] = devices
             if not silent:
                 messagebox.showerror("音訊偵測失敗", str(exc))
+        self._set_audio_sources(outputs, found)
+
+    def _set_audio_sources(self, outputs: list[tuple[str, str]], microphones: list[str]) -> None:
+        self.audio_sources = build_audio_sources(outputs, microphones)
+        self.audio_combo["values"] = list(self.audio_sources)
+        if self.audio_var.get() not in self.audio_sources:
+            self.audio_var.set(SYSTEM_AUDIO_LABEL)
 
     def _selected_formats(self) -> set[str]:
         formats: set[str] = set()
@@ -674,11 +702,10 @@ class RecorderApp:
             messagebox.showerror("匯出格式", "請至少選擇一種匯出格式：.mp4、.mp3 或 .srt。")
             return None
 
-        audio_device = self.audio_var.get().strip()
-        if audio_device == NO_AUDIO_LABEL:
-            audio_device = ""
-        if ("mp3" in formats or "srt" in formats) and not audio_device:
-            messagebox.showerror("音訊來源", ".mp3 或 .srt 需要音訊來源，請選擇或手動輸入音訊裝置。")
+        audio_label = self.audio_var.get()
+        audio_kind, audio_device = self.audio_sources[audio_label]
+        if ("mp3" in formats or "srt" in formats) and audio_kind == "none":
+            messagebox.showerror("音訊來源", ".mp3 或 .srt 需要音訊來源，請選擇音訊來源。")
             return None
 
         try:
@@ -719,6 +746,8 @@ class RecorderApp:
             "audio_quality": self.audio_quality_var.get(),
             "delay_seconds": delay_seconds,
             "duration_seconds": duration_seconds,
+            "audio_label": audio_label,
+            "audio_kind": audio_kind,
             "audio_device": audio_device,
             "start_dt": start_dt,
             "end_dt": end_dt,
@@ -915,8 +944,8 @@ class RecorderApp:
 
         self.ffmpeg_log = []
         self.system_audio = None
-        if config["audio_device"] == SYSTEM_AUDIO_LABEL:
-            stream = SystemAudioStream(self._log)
+        if config["audio_kind"] == "system":
+            stream = SystemAudioStream(self._log, config["audio_device"])
             try:
                 stream.start()
             except Exception as exc:
@@ -963,7 +992,7 @@ class RecorderApp:
         else:
             self.status_var.set("錄製中")
         self._enable_power_blocker()
-        self._log("錄製已開始。")
+        self._log(f"錄製已開始。音訊來源：{config['audio_label']}")
         self._log("FFmpeg 指令：" + " ".join(self._quote_arg(arg) for arg in cmd))
 
         threading.Thread(target=self._drain_ffmpeg_log, daemon=True).start()
@@ -1300,7 +1329,7 @@ class RecorderApp:
             formats = self.active_config["formats"]
             quality = self.active_config["quality"]
             audio_quality = self.active_config["audio_quality"]
-            audio_enabled = bool(self.active_config["audio_device"])
+            audio_enabled = self.active_config["audio_kind"] != "none"
 
         preset = QUALITY_PRESETS[quality]
         mp3_kbps = AUDIO_PRESETS[audio_quality]["kbps"] if audio_enabled else 0

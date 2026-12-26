@@ -130,10 +130,80 @@ class _Clock:
         return counter.value / self._frequency
 
 
-class _DefaultOutput:
-    """預設播放裝置的 loopback 擷取串流。"""
+class _PropertyKey(ctypes.Structure):
+    _fields_ = [("fmtid", _GUID), ("pid", ctypes.c_uint32)]
 
-    def __init__(self) -> None:
+
+class _PropVariant(ctypes.Structure):
+    _fields_ = [
+        ("vt", ctypes.c_uint16),
+        ("reserved", ctypes.c_uint16 * 3),
+        ("pointer", ctypes.c_void_p),
+        ("padding", ctypes.c_void_p),
+    ]
+
+
+def _create_enumerator(enumerator: ctypes.c_void_p) -> None:
+    clsid, iid = _GUID(_CLSID_ENUMERATOR), _GUID(_IID_ENUMERATOR)
+    result = ctypes.windll.ole32.CoCreateInstance(
+        ctypes.byref(clsid), None, _CLSCTX_ALL, ctypes.byref(iid), ctypes.byref(enumerator)
+    )
+    if result < 0:
+        raise LoopbackError(f"無法使用 Windows 音訊服務（0x{result & 0xFFFFFFFF:08X}）。")
+
+
+def _read_id(device: ctypes.c_void_p) -> str:
+    pointer = ctypes.c_void_p()
+    _call(device, 5, _ref(pointer))
+    try:
+        return ctypes.wstring_at(pointer.value)
+    finally:
+        ctypes.windll.ole32.CoTaskMemFree(pointer)
+
+
+def _read_name(device: ctypes.c_void_p) -> str:
+    store, value = ctypes.c_void_p(), _PropVariant()
+    key = _PropertyKey(_GUID("A45C254E-DF1C-4EFD-8020-67D146A850E0"), 14)  # FriendlyName
+    _call(device, 4, ctypes.c_uint32(0), _ref(store))
+    try:
+        _call(store, 5, _ref(key), _ref(value))
+        is_text = value.vt == 31 and value.pointer
+        return ctypes.wstring_at(value.pointer) if is_text else ""
+    finally:
+        ctypes.windll.ole32.PropVariantClear(ctypes.byref(value))
+        _release(store)
+
+
+def list_output_devices() -> list[tuple[str, str]]:
+    """列出使用中的播放裝置，回傳 [(名稱, 裝置 ID), ...]。"""
+    initialized = ctypes.windll.ole32.CoInitializeEx(None, 2) >= 0
+    enumerator, collection = ctypes.c_void_p(), ctypes.c_void_p()
+    devices: list[tuple[str, str]] = []
+    try:
+        _create_enumerator(enumerator)
+        _call(enumerator, 3, ctypes.c_int(0), ctypes.c_uint32(1), _ref(collection))
+        count = ctypes.c_uint32()
+        _call(collection, 3, _ref(count))
+        for index in range(count.value):
+            device = ctypes.c_void_p()
+            _call(collection, 4, ctypes.c_uint32(index), _ref(device))
+            try:
+                devices.append((_read_name(device), _read_id(device)))
+            finally:
+                _release(device)
+    finally:
+        _release(collection)
+        _release(enumerator)
+        if initialized:
+            ctypes.windll.ole32.CoUninitialize()
+    return devices
+
+
+class _Output:
+    """播放裝置的 loopback 擷取串流；wanted_id 為空字串時使用預設播放裝置。"""
+
+    def __init__(self, wanted_id: str = "") -> None:
+        self.wanted_id = wanted_id
         self.enumerator = ctypes.c_void_p()
         self.client = ctypes.c_void_p()
         self.capture = ctypes.c_void_p()
@@ -145,16 +215,10 @@ class _DefaultOutput:
             raise
 
     def _open(self) -> None:
-        clsid, iid = _GUID(_CLSID_ENUMERATOR), _GUID(_IID_ENUMERATOR)
-        result = ctypes.windll.ole32.CoCreateInstance(
-            ctypes.byref(clsid), None, _CLSCTX_ALL, ctypes.byref(iid), ctypes.byref(self.enumerator)
-        )
-        if result < 0:
-            raise LoopbackError(f"無法使用 Windows 音訊服務（0x{result & 0xFFFFFFFF:08X}）。")
-
-        device = self._default_device()
+        _create_enumerator(self.enumerator)
+        device = self._find_device()
         try:
-            self.device_id = self._read_id(device)
+            self.device_id = _read_id(device)
             iid = _GUID(_IID_AUDIO_CLIENT)
             _call(
                 device, 3, _ref(iid), ctypes.c_uint32(_CLSCTX_ALL), ctypes.c_void_p(), _ref(self.client)
@@ -177,27 +241,21 @@ class _DefaultOutput:
         _call(self.client, 14, _ref(iid), _ref(self.capture))
         _call(self.client, 10)
 
-    def _default_device(self) -> ctypes.c_void_p:
+    def _find_device(self) -> ctypes.c_void_p:
         device = ctypes.c_void_p()
         try:
-            _call(self.enumerator, 4, ctypes.c_int(0), ctypes.c_int(0), _ref(device))
+            if self.wanted_id:
+                _call(self.enumerator, 5, ctypes.c_wchar_p(self.wanted_id), _ref(device))
+            else:
+                _call(self.enumerator, 4, ctypes.c_int(0), ctypes.c_int(0), _ref(device))
         except LoopbackError as exc:
             raise LoopbackError(f"找不到可用的播放裝置（喇叭或耳機）。{exc}") from exc
         return device
 
-    @staticmethod
-    def _read_id(device: ctypes.c_void_p) -> str:
-        pointer = ctypes.c_void_p()
-        _call(device, 5, _ref(pointer))
+    def is_current(self) -> bool:
+        device = self._find_device()
         try:
-            return ctypes.wstring_at(pointer.value)
-        finally:
-            ctypes.windll.ole32.CoTaskMemFree(pointer)
-
-    def is_default(self) -> bool:
-        device = self._default_device()
-        try:
-            return self._read_id(device) == self.device_id
+            return _read_id(device) == self.device_id
         finally:
             _release(device)
 
@@ -237,8 +295,11 @@ class SystemAudioStream:
     使用順序：start() → 以 input_args() 啟動 FFmpeg → set_video_start() → stop()
     """
 
-    def __init__(self, log: Callable[[str], None] = lambda _message: None) -> None:
+    def __init__(
+        self, log: Callable[[str], None] = lambda _message: None, device_id: str = ""
+    ) -> None:
         self._log = log
+        self._device_id = device_id
         self._clock = _Clock()
         self._stop = threading.Event()
         self._ready = threading.Event()
@@ -286,21 +347,21 @@ class SystemAudioStream:
     def _capture_loop(self) -> None:
         ole32 = ctypes.windll.ole32
         initialized = ole32.CoInitializeEx(None, 0) >= 0
-        output: _DefaultOutput | None = None
+        output: _Output | None = None
         try:
-            output = _DefaultOutput()
+            output = _Output(self._device_id)
             self._ready.set()
             timeline = Timeline(self._origin)
             next_check = self._clock.now() + 2
             while not self._stop.is_set():
                 now = self._clock.now()
                 try:
-                    if output is None or (now >= next_check and not output.is_default()):
+                    if output is None or (now >= next_check and not output.is_current()):
                         if output is not None:
                             output.close()
                             output = None
-                        output = _DefaultOutput()
-                        self._log("播放裝置已變更，改為擷取新的預設播放裝置。")
+                        output = _Output(self._device_id)
+                        self._log("播放裝置已變更，已重新連接擷取來源。")
                     if now >= next_check:
                         next_check = now + 2
                     while (packet := output.read()) is not None:

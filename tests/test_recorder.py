@@ -64,12 +64,27 @@ class CommandTests(unittest.TestCase):
 class SystemAudioTests(unittest.TestCase):
     def test_command_uses_loopback_instead_of_dshow(self):
         cmd = rec.build_record_command(
-            "ffmpeg", "720p", "高音質（192k）", rec.SYSTEM_AUDIO_LABEL, 0, Path("o.mp4"),
+            "ffmpeg", "720p", "高音質（192k）", "", 0, Path("o.mp4"),
             ["-f", "f32le", "-i", "tcp://127.0.0.1:1"],
         )  # fmt: skip
         self.assertIn("tcp://127.0.0.1:1", cmd)
         self.assertNotIn("dshow", cmd)
         self.assertIn("1:a:0", cmd)
+
+    def test_audio_sources_separate_playback_from_microphone(self):
+        sources = rec.build_audio_sources(
+            [("Headphones (Realtek(R) Audio)", "id1"), ("USB", "id2"), ("USB", "id3")],
+            ["Microphone (Realtek(R) Audio)"],
+        )
+        self.assertEqual(next(iter(sources)), rec.SYSTEM_AUDIO_LABEL)
+        self.assertEqual(
+            sources[rec.OUTPUT_LABEL_PREFIX + "Headphones (Realtek(R) Audio)"], ("system", "id1")
+        )
+        self.assertEqual(
+            sources[rec.MICROPHONE_LABEL_PREFIX + "Microphone (Realtek(R) Audio)"],
+            ("microphone", "Microphone (Realtek(R) Audio)"),
+        )
+        self.assertEqual({v[1] for v in sources.values()} & {"id2", "id3"}, {"id2", "id3"})
 
     def test_parse_input_start(self):
         line = "Duration: N/A, start: 1798298659.942855, bitrate: 2211852 kb/s"
