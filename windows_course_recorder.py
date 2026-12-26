@@ -11,9 +11,8 @@ Windows 網路課程螢幕錄製工具
    pip install openai-whisper
 
 音訊來源：
-- 本工具透過 FFmpeg DirectShow 錄音。
-- 若要錄製電腦播放聲音，通常需在 Windows 啟用「立體聲混音 / Stereo Mix」、
-  使用虛擬音訊裝置，或選擇可擷取系統聲音的裝置。
+- 預設以 WASAPI loopback 直接擷取電腦正在播放的聲音（含瀏覽器影片）。
+- 也可選擇麥克風等錄音裝置，透過 FFmpeg DirectShow 錄音。
 
 請只錄製你有權保存或備份的課程內容。
 """
@@ -23,6 +22,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import importlib.util
+import math
 import os
 from pathlib import Path
 import queue
@@ -35,15 +35,36 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from datetime import datetime, timedelta
 
+from windows_loopback import SystemAudioStream, list_output_devices
+
 
 APP_TITLE = "Windows 課程串流螢幕錄製工具"
 NO_AUDIO_LABEL = "不錄音 / 無音訊"
+SYSTEM_AUDIO_LABEL = "電腦播放的聲音（建議，自動跟隨目前的喇叭或耳機）"
+OUTPUT_LABEL_PREFIX = "電腦播放的聲音："
+MICROPHONE_LABEL_PREFIX = "麥克風（只錄外部聲音）："
 
+BEST_QUALITY = "最佳畫質（原始解析度）"
+
+# height 為 None 代表不縮放；有 crf 者以固定品質編碼，video_kbps 只用於預估大小。
 QUALITY_PRESETS = {
-    "480p": {"height": 480, "video_kbps": 1400, "audio_kbps": 128, "mp3_kbps": 128},
-    "720p": {"height": 720, "video_kbps": 2800, "audio_kbps": 160, "mp3_kbps": 160},
-    "1080p": {"height": 1080, "video_kbps": 5500, "audio_kbps": 192, "mp3_kbps": 192},
+    "480p": {"height": 480, "video_kbps": 1400},
+    "720p": {"height": 720, "video_kbps": 2800},
+    "1080p": {"height": 1080, "video_kbps": 5500},
+    BEST_QUALITY: {"height": None, "video_kbps": 12000, "crf": 17},
 }
+
+AUDIO_PRESETS = {
+    "標準（128k）": {"kbps": 128},
+    "高音質（192k）": {"kbps": 192},
+    "最佳音質（320k）": {"kbps": 320},
+}
+DEFAULT_AUDIO_QUALITY = "高音質（192k）"
+
+START_BUTTON_TEXT = "開始錄影"
+SHUTDOWN_COUNTDOWN_SECONDS = 60
+SCHEDULE_OVERLAY_SECONDS = 10
+FORCE_STOP_SECONDS = 60
 
 CREATE_NO_WINDOW = 0
 if os.name == "nt":
@@ -140,6 +161,127 @@ def parse_datetime_value(value: str) -> datetime | None:
             pass
 
     raise ValueError("時間格式需為 YYYY-MM-DD HH:MM:SS，或只輸入 HH:MM / HH:MM:SS。")
+
+
+def parse_time_parts(hours: str, minutes: str, seconds: str) -> int:
+    """將時 / 分 / 秒欄位換算為秒數，空白視為 0。"""
+    total = 0
+    for text, factor in ((hours, 3600), (minutes, 60), (seconds, 1)):
+        text = text.strip()
+        if not text:
+            continue
+        if not (text.isascii() and text.isdigit()):
+            raise ValueError("時、分、秒只能輸入 0 或正整數。")
+        total += int(text) * factor
+    if total > 7 * 24 * 3600:
+        raise ValueError("時間長度不可超過 7 天。")
+    return total
+
+
+def resolve_start(now: datetime, start_dt: datetime | None, delay_seconds: int) -> datetime:
+    """未到的排程開始時間優先；否則從現在起延遲 delay_seconds 秒。"""
+    if start_dt and start_dt > now:
+        return start_dt
+    return now + timedelta(seconds=delay_seconds)
+
+
+def resolve_stop(
+    started_at: datetime, end_dt: datetime | None, duration_seconds: int
+) -> datetime | None:
+    """結束時間與錄製時長同時設定時，取較早者。"""
+    candidates = []
+    if end_dt:
+        candidates.append(end_dt)
+    if duration_seconds:
+        candidates.append(started_at + timedelta(seconds=duration_seconds))
+    return min(candidates) if candidates else None
+
+
+def build_record_command(
+    ffmpeg_path: str,
+    quality: str,
+    audio_quality: str,
+    audio_device: str,
+    duration_seconds: int,
+    output_path: Path,
+    system_audio_args: list[str] | None = None,
+) -> list[str]:
+    preset = QUALITY_PRESETS[quality]
+    cmd = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "info"]
+    cmd += ["-thread_queue_size", "1024", "-f", "gdigrab", "-framerate", "30", "-i", "desktop"]
+    has_audio = bool(system_audio_args or audio_device)
+    if system_audio_args:
+        cmd += ["-thread_queue_size", "1024", *system_audio_args]
+    elif audio_device:
+        cmd += ["-thread_queue_size", "1024", "-f", "dshow", "-i", f"audio={audio_device}"]
+
+    cmd += ["-map", "0:v:0"]
+    if has_audio:
+        cmd += ["-map", "1:a:0"]
+
+    if preset["height"] is None:
+        # yuv420p 需要偶數寬高，最多裁掉一個像素，不重新縮放。
+        cmd += ["-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0"]
+    else:
+        cmd += ["-vf", f"scale=-2:{preset['height']}"]
+
+    cmd += ["-r", "30", "-c:v", "libx264", "-preset", "veryfast"]
+    if "crf" in preset:
+        cmd += ["-crf", str(preset["crf"])]
+    else:
+        kbps = preset["video_kbps"]
+        cmd += ["-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.25)}k", "-bufsize", f"{kbps * 2}k"]
+    cmd += ["-pix_fmt", "yuv420p"]
+
+    if has_audio:
+        kbps = AUDIO_PRESETS[audio_quality]["kbps"]
+        cmd += ["-c:a", "aac", "-b:a", f"{kbps}k", "-ar", "48000", "-ac", "2"]
+    else:
+        cmd.append("-an")
+
+    if duration_seconds:
+        cmd += ["-t", str(duration_seconds)]
+    # 不使用 +faststart：它會在停止時重寫整個檔案，長時間錄影會拖慢收尾。
+    cmd.append(str(output_path))
+    return cmd
+
+
+def build_audio_sources(
+    outputs: list[tuple[str, str]], microphones: list[str]
+) -> dict[str, tuple[str, str]]:
+    """建立「選單文字 → (種類, 裝置)」對照，明確區分播放聲音與麥克風。"""
+    sources = {SYSTEM_AUDIO_LABEL: ("system", "")}
+    for name, device_id in outputs:
+        label = OUTPUT_LABEL_PREFIX + (name or "未命名裝置")
+        number = 2
+        while label in sources:
+            label = f"{OUTPUT_LABEL_PREFIX}{name or '未命名裝置'} #{number}"
+            number += 1
+        sources[label] = ("system", device_id)
+    for name in microphones:
+        sources[MICROPHONE_LABEL_PREFIX + name] = ("microphone", name)
+    sources[NO_AUDIO_LABEL] = ("none", "")
+    return sources
+
+
+def parse_input_start(line: str) -> float | None:
+    """從 FFmpeg 的「Duration: N/A, start: 1798298659.94」取得第一格畫面的時間。"""
+    match = re.search(r"Duration:.*\bstart: (\d{9,}\.\d+)", line)
+    return float(match.group(1)) if match else None
+
+
+def shutdown_windows() -> None:
+    # /t 0 且不加 /f：不強制關閉有未儲存內容的程式。
+    proc = subprocess.run(
+        ["shutdown", "/s", "/t", "0"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        creationflags=CREATE_NO_WINDOW,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(detail or f"shutdown 回傳碼 {proc.returncode}")
 
 
 def srt_timestamp(seconds: float) -> str:
@@ -261,7 +403,8 @@ class RecorderApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("780x690")
+        height = min(800, self.root.winfo_screenheight() - 90)
+        self.root.geometry(f"780x{height}")
         self.root.minsize(720, 620)
 
         self.ffmpeg_path = find_ffmpeg()
@@ -270,6 +413,8 @@ class RecorderApp:
         self.ffmpeg_log: list[str] = []
 
         self.proc: subprocess.Popen[str] | None = None
+        self.system_audio: SystemAudioStream | None = None
+        self.audio_sources = build_audio_sources([], [])
         self.recording = False
         self.waiting_schedule = False
         self.stop_requested = False
@@ -277,16 +422,25 @@ class RecorderApp:
         self.scheduled_start: datetime | None = None
         self.scheduled_end: datetime | None = None
         self.active_config: dict | None = None
+        self.overlay: tk.Toplevel | None = None
+        self.overlay_dismissed = False
+        self.overlay_var = tk.StringVar(value="")
+        self.shutdown_dialog: tk.Toplevel | None = None
+        self.shutdown_text_var = tk.StringVar(value="")
 
         output_dir = Path(__file__).resolve().parent
         self.output_dir_var = tk.StringVar(value=str(output_dir))
         self.auto_name_var = tk.BooleanVar(value=True)
         self.filename_var = tk.StringVar(value=default_base_name())
         self.quality_var = tk.StringVar(value="720p")
+        self.audio_quality_var = tk.StringVar(value=DEFAULT_AUDIO_QUALITY)
+        self.delay_vars = [tk.StringVar(value="0") for _ in range(3)]
+        self.duration_vars = [tk.StringVar(value="0") for _ in range(3)]
+        self.shutdown_var = tk.BooleanVar(value=False)
         self.mp4_var = tk.BooleanVar(value=True)
         self.mp3_var = tk.BooleanVar(value=False)
         self.srt_var = tk.BooleanVar(value=False)
-        self.audio_var = tk.StringVar(value=NO_AUDIO_LABEL)
+        self.audio_var = tk.StringVar(value=SYSTEM_AUDIO_LABEL)
         self.start_time_var = tk.StringVar(value="")
         self.end_time_var = tk.StringVar(value="")
         self.minimize_var = tk.BooleanVar(value=True)
@@ -353,8 +507,21 @@ class RecorderApp:
                 value=quality,
             ).pack(side="left", padx=8)
 
+        audio_quality_frame = ttk.Frame(record_frame)
+        audio_quality_frame.grid(row=3, column=0, columnspan=3, sticky="w", padx=8, pady=6)
+        ttk.Label(audio_quality_frame, text="錄製音質").pack(side="left", padx=(0, 8))
+        for audio_quality in AUDIO_PRESETS:
+            ttk.Radiobutton(
+                audio_quality_frame,
+                text=audio_quality,
+                variable=self.audio_quality_var,
+                value=audio_quality,
+            ).pack(side="left", padx=8)
+
         ttk.Label(record_frame, text="音訊來源").grid(row=1, column=0, sticky="w", padx=8, pady=6)
-        self.audio_combo = ttk.Combobox(record_frame, textvariable=self.audio_var, state="normal")
+        self.audio_combo = ttk.Combobox(record_frame, textvariable=self.audio_var, state="readonly")
+        # 避免滑鼠滾輪經過時不小心改到音訊來源。
+        self.audio_combo.bind("<MouseWheel>", lambda _event: "break")
         self.audio_combo.grid(row=1, column=1, sticky="ew", padx=8, pady=6)
         ttk.Button(record_frame, text="重新偵測", command=self._refresh_audio_devices).grid(
             row=1, column=2, sticky="e", padx=8, pady=6
@@ -370,7 +537,7 @@ class RecorderApp:
             variable=self.minimize_var,
         ).grid(row=2, column=2, sticky="w", padx=8, pady=6)
 
-        schedule_frame = ttk.LabelFrame(main, text="排程設定（可留空）")
+        schedule_frame = ttk.LabelFrame(main, text="時間設定（可留空或填 0）")
         schedule_frame.pack(fill="x", **pad)
         schedule_frame.columnconfigure(1, weight=1)
         schedule_frame.columnconfigure(3, weight=1)
@@ -387,6 +554,17 @@ class RecorderApp:
             schedule_frame,
             text="格式：YYYY-MM-DD HH:MM:SS；也可只輸入 HH:MM 或 HH:MM:SS。",
         ).grid(row=1, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 6))
+        self._build_time_fields(schedule_frame, 2, 0, "按下後延遲", self.delay_vars)
+        self._build_time_fields(schedule_frame, 2, 2, "錄製時長", self.duration_vars)
+        ttk.Label(
+            schedule_frame,
+            text="已設定未到的開始時間時，不套用延遲；時長 0 為不限。時長與結束時間並用時，以先到者為準。",
+        ).grid(row=3, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 6))
+        ttk.Checkbutton(
+            schedule_frame,
+            text=f"錄完並匯出後自動關機（關機前倒數 {SHUTDOWN_COUNTDOWN_SECONDS} 秒，可取消）",
+            variable=self.shutdown_var,
+        ).grid(row=4, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 6))
 
         status_frame = ttk.LabelFrame(main, text="狀態")
         status_frame.pack(fill="x", **pad)
@@ -406,7 +584,7 @@ class RecorderApp:
 
         button_frame = ttk.Frame(main)
         button_frame.pack(fill="x", padx=12, pady=(8, 4))
-        self.start_button = ttk.Button(button_frame, text="開始 / 啟用排程", command=self._start_or_schedule)
+        self.start_button = ttk.Button(button_frame, text=START_BUTTON_TEXT, command=self._start_or_schedule)
         self.start_button.pack(side="left", padx=(0, 8))
         self.stop_button = ttk.Button(button_frame, text="停止錄製", command=self._stop_recording, state="disabled")
         self.stop_button.pack(side="left", padx=8)
@@ -420,6 +598,16 @@ class RecorderApp:
         scrollbar.pack(side="right", fill="y", padx=(0, 8), pady=8)
         self.log_text.configure(yscrollcommand=scrollbar.set)
         self._log("工具已啟動。請確認 FFmpeg 與音訊來源設定。")
+
+    def _build_time_fields(
+        self, parent: ttk.LabelFrame, row: int, column: int, label: str, variables: list[tk.StringVar]
+    ) -> None:
+        ttk.Label(parent, text=label).grid(row=row, column=column, sticky="w", padx=8, pady=6)
+        frame = ttk.Frame(parent)
+        frame.grid(row=row, column=column + 1, sticky="w", padx=8, pady=6)
+        for variable, unit, limit in zip(variables, ("時", "分", "秒"), (99, 999, 999)):
+            ttk.Spinbox(frame, from_=0, to=limit, width=4, textvariable=variable).pack(side="left")
+            ttk.Label(frame, text=unit).pack(side="left", padx=(2, 8))
 
     def _choose_output_dir(self) -> None:
         selected = filedialog.askdirectory(initialdir=self.output_dir_var.get())
@@ -443,13 +631,18 @@ class RecorderApp:
 
     def _refresh_audio_devices(self, silent: bool = False) -> None:
         if not self.ffmpeg_path:
-            self.audio_combo["values"] = [NO_AUDIO_LABEL]
-            self.audio_var.set(NO_AUDIO_LABEL)
+            self._set_audio_sources([], [])
             if not silent:
                 messagebox.showerror("FFmpeg", "找不到 ffmpeg.exe。請安裝 FFmpeg 並加入 PATH。")
             return
 
-        devices = [NO_AUDIO_LABEL]
+        outputs: list[tuple[str, str]] = []
+        found: list[str] = []
+        try:
+            outputs = list_output_devices()
+            self._log("偵測到播放裝置：" + ("、".join(name for name, _id in outputs) or "無"))
+        except Exception as exc:
+            self._log(f"無法列出播放裝置：{exc}")
         try:
             cmd = [
                 self.ffmpeg_path,
@@ -471,26 +664,23 @@ class RecorderApp:
                 creationflags=CREATE_NO_WINDOW,
             )
             output = (proc.stdout or "") + "\n" + (proc.stderr or "")
-            found: list[str] = []
             for line in output.splitlines():
                 match = re.search(r'"(.+?)"\s+\(audio\)', line)
                 if match:
                     name = match.group(1).strip()
                     if name and name not in found:
                         found.append(name)
-            devices.extend(found)
-            self.audio_combo["values"] = devices
-            if self.audio_var.get() not in devices:
-                self.audio_var.set(found[0] if found else NO_AUDIO_LABEL)
-            if found:
-                self._log(f"偵測到音訊來源：{', '.join(found)}")
-            elif not silent:
-                self._log("未偵測到 DirectShow 音訊來源，可手動輸入 FFmpeg 可用的音訊裝置名稱。")
+            self._log("偵測到麥克風：" + ("、".join(found) or "無"))
         except Exception as exc:
-            self.audio_combo["values"] = devices
-            self.audio_var.set(NO_AUDIO_LABEL)
             if not silent:
                 messagebox.showerror("音訊偵測失敗", str(exc))
+        self._set_audio_sources(outputs, found)
+
+    def _set_audio_sources(self, outputs: list[tuple[str, str]], microphones: list[str]) -> None:
+        self.audio_sources = build_audio_sources(outputs, microphones)
+        self.audio_combo["values"] = list(self.audio_sources)
+        if self.audio_var.get() not in self.audio_sources:
+            self.audio_var.set(SYSTEM_AUDIO_LABEL)
 
     def _selected_formats(self) -> set[str]:
         formats: set[str] = set()
@@ -512,11 +702,10 @@ class RecorderApp:
             messagebox.showerror("匯出格式", "請至少選擇一種匯出格式：.mp4、.mp3 或 .srt。")
             return None
 
-        audio_device = self.audio_var.get().strip()
-        if audio_device == NO_AUDIO_LABEL:
-            audio_device = ""
-        if ("mp3" in formats or "srt" in formats) and not audio_device:
-            messagebox.showerror("音訊來源", ".mp3 或 .srt 需要音訊來源，請選擇或手動輸入音訊裝置。")
+        audio_label = self.audio_var.get()
+        audio_kind, audio_device = self.audio_sources[audio_label]
+        if ("mp3" in formats or "srt" in formats) and audio_kind == "none":
+            messagebox.showerror("音訊來源", ".mp3 或 .srt 需要音訊來源，請選擇音訊來源。")
             return None
 
         try:
@@ -526,10 +715,16 @@ class RecorderApp:
             messagebox.showerror("排程時間格式錯誤", str(exc))
             return None
 
-        now = datetime.now()
-        planned_start = start_dt if start_dt and start_dt > now else now
+        try:
+            delay_seconds = parse_time_parts(*(var.get() for var in self.delay_vars))
+            duration_seconds = parse_time_parts(*(var.get() for var in self.duration_vars))
+        except ValueError as exc:
+            messagebox.showerror("延遲 / 時長格式錯誤", str(exc))
+            return None
+
+        planned_start = resolve_start(datetime.now(), start_dt, delay_seconds)
         if end_dt and end_dt <= planned_start:
-            messagebox.showerror("排程時間", "結束時間必須晚於開始時間。")
+            messagebox.showerror("排程時間", "結束時間必須晚於實際開始時間（含延遲）。")
             return None
 
         out_dir = Path(self.output_dir_var.get()).expanduser()
@@ -548,6 +743,11 @@ class RecorderApp:
         return {
             "formats": formats,
             "quality": self.quality_var.get(),
+            "audio_quality": self.audio_quality_var.get(),
+            "delay_seconds": delay_seconds,
+            "duration_seconds": duration_seconds,
+            "audio_label": audio_label,
+            "audio_kind": audio_kind,
             "audio_device": audio_device,
             "start_dt": start_dt,
             "end_dt": end_dt,
@@ -597,13 +797,7 @@ class RecorderApp:
 
     def _start_or_schedule(self) -> None:
         if self.waiting_schedule:
-            self.waiting_schedule = False
-            self.active_config = None
-            self.scheduled_start = None
-            self.scheduled_end = None
-            self.start_button.configure(text="開始 / 啟用排程")
-            self.status_var.set("已取消排程")
-            self._log("排程已取消。")
+            self._cancel_waiting()
             return
 
         if self.recording:
@@ -614,19 +808,118 @@ class RecorderApp:
             return
 
         self.active_config = config
-        start_dt = config["start_dt"]
-        end_dt = config["end_dt"]
-        self.scheduled_end = end_dt
+        now = datetime.now()
+        start_at = resolve_start(now, config["start_dt"], config["delay_seconds"])
+        config["is_schedule"] = start_at == config["start_dt"]
 
-        if start_dt and start_dt > datetime.now():
-            self.waiting_schedule = True
-            self.scheduled_start = start_dt
-            self.start_button.configure(text="取消排程")
-            self.stop_button.configure(state="disabled")
-            self.status_var.set(f"等待排程開始：{start_dt:%Y-%m-%d %H:%M:%S}")
-            self._log(f"已設定排程，將於 {start_dt:%Y-%m-%d %H:%M:%S} 開始錄製。")
-        else:
-            self._start_recording_now()
+        if start_at <= now:
+            self._prepare_recording()
+            return
+
+        self.waiting_schedule = True
+        self.scheduled_start = start_at
+        self.overlay_dismissed = False
+        self.start_button.configure(text="取消倒數 / 排程")
+        self.stop_button.configure(state="disabled")
+        # 等待期間也要防止休眠，否則時間到時電腦可能已睡著。
+        self._enable_power_blocker()
+        self.status_var.set(f"等待開始：{start_at:%Y-%m-%d %H:%M:%S}")
+        self._log(f"將於 {start_at:%Y-%m-%d %H:%M:%S} 開始錄製。")
+        self._countdown_tick()
+
+    def _enable_power_blocker(self) -> None:
+        self.power_blocker.enable(self.root.winfo_id())
+        self.awake_var.set("防黑屏 / 休眠 / 關機：已啟用")
+
+    def _disable_power_blocker(self) -> None:
+        self.power_blocker.disable()
+        self.awake_var.set("防黑屏 / 休眠 / 關機：未啟用")
+
+    def _cancel_waiting(self) -> None:
+        self.waiting_schedule = False
+        self.scheduled_start = None
+        self._close_overlay()
+        self._disable_power_blocker()
+        self._reset_after_export()
+        self.status_var.set("已取消倒數 / 排程")
+        self._log("倒數 / 排程已取消。")
+
+    def _countdown_tick(self) -> None:
+        if not self.waiting_schedule or not self.scheduled_start or not self.active_config:
+            return
+        remaining = (self.scheduled_start - datetime.now()).total_seconds()
+        if remaining <= 0:
+            self._log("時間到，開始錄製。")
+            self._prepare_recording()
+            return
+
+        text = format_duration(math.ceil(remaining))
+        self.elapsed_var.set(f"距離開始：{text}")
+        show = not self.active_config["is_schedule"] or remaining <= SCHEDULE_OVERLAY_SECONDS
+        if show and not self.overlay_dismissed:
+            self.overlay_var.set(str(math.ceil(remaining)) if remaining <= 60 else text)
+            if self.overlay is None:
+                self._open_overlay()
+        self.root.after(100, self._countdown_tick)
+
+    def _open_overlay(self) -> None:
+        window = tk.Toplevel(self.root)
+        self.overlay = window
+        window.title("即將開始錄影")
+        window.configure(bg="#1f1f1f")
+        window.attributes("-topmost", True)
+        window.resizable(False, False)
+        window.protocol("WM_DELETE_WINDOW", self._hide_overlay)
+        tk.Label(
+            window, text="即將開始錄影", bg="#1f1f1f", fg="white", font=("Microsoft JhengHei UI", 16)
+        ).pack(pady=(16, 0))
+        tk.Label(
+            window,
+            textvariable=self.overlay_var,
+            bg="#1f1f1f",
+            fg="#ff5252",
+            width=8,
+            font=("Segoe UI", 64, "bold"),
+        ).pack(padx=24)
+        buttons = tk.Frame(window, bg="#1f1f1f")
+        buttons.pack(pady=(0, 16))
+        ttk.Button(buttons, text="隱藏倒數", command=self._hide_overlay).pack(side="left", padx=6)
+        ttk.Button(buttons, text="取消錄影", command=self._cancel_waiting).pack(side="left", padx=6)
+        self._center_window(window)
+
+    def _center_window(self, window: tk.Toplevel) -> None:
+        window.update_idletasks()
+        x = (window.winfo_screenwidth() - window.winfo_reqwidth()) // 2
+        y = (window.winfo_screenheight() - window.winfo_reqheight()) // 3
+        window.geometry(f"+{x}+{y}")
+
+    def _hide_overlay(self) -> None:
+        self.overlay_dismissed = True
+        self._close_overlay()
+
+    def _close_overlay(self) -> None:
+        if self.overlay is not None:
+            self.overlay.destroy()
+            self.overlay = None
+
+    def _prepare_recording(self) -> None:
+        """先收起倒數與主視窗，再啟動 FFmpeg，避免它們被錄進畫面。"""
+        self.waiting_schedule = False
+        self.scheduled_start = None
+        self._close_overlay()
+        self.start_button.configure(text=START_BUTTON_TEXT, state="disabled")
+        self.status_var.set("正在啟動錄製")
+        if self.minimize_var.get():
+            self.root.iconify()
+        self.root.after(300, self._start_recording_now)
+
+    def _abort_start(self, message: str) -> None:
+        self._disable_power_blocker()
+        self._reset_after_export()
+        self.root.deiconify()
+        self.status_var.set("錄製失敗")
+        self._log(f"啟動錄製失敗：{message}")
+        messagebox.showerror("啟動錄製失敗", message)
 
     def _start_recording_now(self) -> None:
         if not self.active_config:
@@ -649,58 +942,26 @@ class RecorderApp:
             )
             self.filename_var.set(config["base"])
 
-        preset = QUALITY_PRESETS[config["quality"]]
-        audio_device = config["audio_device"]
-        output_mp4 = config["recording_mp4_path"]
+        self.ffmpeg_log = []
+        self.system_audio = None
+        if config["audio_kind"] == "system":
+            stream = SystemAudioStream(self._log, config["audio_device"])
+            try:
+                stream.start()
+            except Exception as exc:
+                self._abort_start(f"無法擷取電腦播放的聲音：{exc}")
+                return
+            self.system_audio = stream
 
-        cmd = [
+        cmd = build_record_command(
             self.ffmpeg_path,
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "info",
-            "-f",
-            "gdigrab",
-            "-framerate",
-            "30",
-            "-i",
-            "desktop",
-        ]
-
-        if audio_device:
-            cmd.extend(["-f", "dshow", "-i", f"audio={audio_device}"])
-
-        cmd.extend(["-map", "0:v:0"])
-        if audio_device:
-            cmd.extend(["-map", "1:a:0"])
-
-        cmd.extend(
-            [
-                "-vf",
-                f"scale=-2:{preset['height']}",
-                "-r",
-                "30",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-b:v",
-                f"{preset['video_kbps']}k",
-                "-maxrate",
-                f"{int(preset['video_kbps'] * 1.25)}k",
-                "-bufsize",
-                f"{preset['video_kbps'] * 2}k",
-                "-pix_fmt",
-                "yuv420p",
-            ]
+            config["quality"],
+            config["audio_quality"],
+            config["audio_device"],
+            config["duration_seconds"],
+            config["recording_mp4_path"],
+            self.system_audio.input_args() if self.system_audio else None,
         )
-
-        if audio_device:
-            cmd.extend(["-c:a", "aac", "-b:a", f"{preset['audio_kbps']}k", "-ac", "2"])
-        else:
-            cmd.append("-an")
-
-        cmd.extend(["-movflags", "+faststart", str(output_mp4)])
 
         try:
             self.proc = subprocess.Popen(
@@ -714,24 +975,25 @@ class RecorderApp:
                 creationflags=CREATE_NO_WINDOW,
             )
         except Exception as exc:
-            messagebox.showerror("啟動錄製失敗", str(exc))
+            if self.system_audio:
+                self.system_audio.stop()
+            self._abort_start(str(exc))
             return
 
         self.recording = True
-        self.waiting_schedule = False
         self.stop_requested = False
         self.record_started_at = datetime.now()
-        self.scheduled_start = None
-        self.start_button.configure(text="開始 / 啟用排程", state="disabled")
+        self.scheduled_end = resolve_stop(
+            self.record_started_at, config["end_dt"], config["duration_seconds"]
+        )
         self.stop_button.configure(state="normal")
-        self.status_var.set("錄製中")
-        self.awake_var.set("防黑屏 / 休眠 / 關機：已啟用")
-        self.power_blocker.enable(self.root.winfo_id())
-        self._log("錄製已開始。")
+        if self.scheduled_end:
+            self.status_var.set(f"錄製中，預計 {self.scheduled_end:%Y-%m-%d %H:%M:%S} 結束")
+        else:
+            self.status_var.set("錄製中")
+        self._enable_power_blocker()
+        self._log(f"錄製已開始。音訊來源：{config['audio_label']}")
         self._log("FFmpeg 指令：" + " ".join(self._quote_arg(arg) for arg in cmd))
-
-        if self.minimize_var.get():
-            self.root.after(500, self.root.iconify)
 
         threading.Thread(target=self._drain_ffmpeg_log, daemon=True).start()
         threading.Thread(target=self._wait_for_recording_process, daemon=True).start()
@@ -743,11 +1005,16 @@ class RecorderApp:
 
     def _drain_ffmpeg_log(self) -> None:
         proc = self.proc
+        system_audio = self.system_audio
         if not proc or not proc.stderr:
             return
         try:
             for line in proc.stderr:
                 line = line.strip()
+                if system_audio:
+                    video_start = parse_input_start(line)
+                    if video_start is not None:
+                        system_audio.set_video_start(video_start)
                 if line:
                     self.ffmpeg_log.append(line)
                     if len(self.ffmpeg_log) > 300:
@@ -766,28 +1033,37 @@ class RecorderApp:
 
     def _recording_process_finished(self, returncode: int) -> None:
         was_recording = self.recording
+        if self.system_audio:
+            self.system_audio.stop()
+            if returncode == 0 and not self.system_audio.heard_sound:
+                self._log("提醒：錄製期間沒有偵測到任何播放聲音，請確認影片未靜音。")
+            self.system_audio = None
         self.recording = False
         self.proc = None
-        self.power_blocker.disable()
-        self.awake_var.set("防黑屏 / 休眠 / 關機：未啟用")
         self.start_button.configure(state="disabled")
         self.stop_button.configure(state="disabled")
 
         if returncode != 0 and not self.stop_requested:
+            self._disable_power_blocker()
+            self._reset_after_export()
+            self.root.deiconify()
             self.status_var.set("錄製失敗")
-            self.start_button.configure(state="normal")
             tail = "\n".join(self.ffmpeg_log[-12:])
-            messagebox.showerror("錄製失敗", f"FFmpeg 回傳錯誤碼 {returncode}\n\n{tail}")
             self._log(f"錄製失敗，FFmpeg 回傳錯誤碼 {returncode}。")
+            if self.shutdown_var.get():
+                self._log("因錄製失敗，不執行自動關機。")
+            messagebox.showerror("錄製失敗", f"FFmpeg 回傳錯誤碼 {returncode}\n\n{tail}")
             return
 
         if was_recording:
+            if self.active_config:
+                self.active_config["clean_exit"] = returncode == 0
             self.status_var.set("錄製結束，正在匯出")
             self._log("錄製已結束，開始後處理匯出。")
             threading.Thread(target=self._postprocess_worker, daemon=True).start()
 
     def _stop_recording(self) -> None:
-        if not self.recording or not self.proc:
+        if not self.recording or not self.proc or self.stop_requested:
             return
         self.stop_requested = True
         self.status_var.set("正在停止錄製")
@@ -801,13 +1077,14 @@ class RecorderApp:
                 self.proc.terminate()
             except Exception:
                 pass
-        self.root.after(7000, self._force_stop_if_needed)
+        proc = self.proc
+        self.root.after(FORCE_STOP_SECONDS * 1000, lambda: self._force_stop_if_needed(proc))
 
-    def _force_stop_if_needed(self) -> None:
-        if self.proc and self.proc.poll() is None:
+    def _force_stop_if_needed(self, proc: subprocess.Popen[str]) -> None:
+        if proc.poll() is None:
             self._log("FFmpeg 未在預期時間內結束，改用強制停止。")
             try:
-                self.proc.terminate()
+                proc.terminate()
             except Exception:
                 pass
 
@@ -821,7 +1098,14 @@ class RecorderApp:
         errors: list[str] = []
         source_mp4: Path = config["recording_mp4_path"]
         formats: set[str] = config["formats"]
-        preset = QUALITY_PRESETS[config["quality"]]
+        audio_kbps = AUDIO_PRESETS[config["audio_quality"]]["kbps"]
+
+        source_ok = source_mp4.exists() and source_mp4.stat().st_size > 0
+        if not source_ok:
+            errors.append("找不到錄製檔或檔案是空的。")
+        elif not config.get("clean_exit", True):
+            errors.append("FFmpeg 未正常結束，錄製檔可能不完整。")
+        config["recording_ok"] = not errors
 
         if "mp4" in formats and source_mp4.exists():
             created.append(config["mp4_path"])
@@ -839,7 +1123,7 @@ class RecorderApp:
                         "-c:a",
                         "libmp3lame",
                         "-b:a",
-                        f"{preset['mp3_kbps']}k",
+                        f"{audio_kbps}k",
                         str(mp3_path),
                     ],
                     "MP3 匯出",
@@ -945,11 +1229,11 @@ class RecorderApp:
                 pass
 
     def _export_finished(self, created: list[Path], errors: list[str]) -> None:
+        recording_ok = bool(self.active_config and self.active_config.get("recording_ok"))
         if errors:
             self.status_var.set("匯出完成，但有錯誤")
             for error in errors:
                 self._log(error)
-            messagebox.showwarning("匯出完成但有錯誤", "\n".join(errors))
         else:
             self.status_var.set("匯出完成")
             self._log("匯出完成。")
@@ -961,11 +1245,73 @@ class RecorderApp:
 
         self._reset_after_export()
 
+        # 影片已完整保存時才關機；字幕或 mp3 失敗會保留錄製檔，不阻擋關機。
+        if self.shutdown_var.get() and recording_ok:
+            self._begin_shutdown_countdown(errors)
+            return
+
+        self._disable_power_blocker()
+        if self.shutdown_var.get():
+            self._log("錄製檔可能不完整，不執行自動關機。")
+        if errors:
+            messagebox.showwarning("匯出完成但有錯誤", "\n".join(errors))
+
+    def _begin_shutdown_countdown(self, errors: list[str]) -> None:
+        self.start_button.configure(state="disabled")
+        self._log(f"將在 {SHUTDOWN_COUNTDOWN_SECONDS} 秒後自動關機，可按「取消關機」中止。")
+        window = tk.Toplevel(self.root)
+        self.shutdown_dialog = window
+        window.title("即將自動關機")
+        window.attributes("-topmost", True)
+        window.resizable(False, False)
+        window.protocol("WM_DELETE_WINDOW", self._cancel_shutdown)
+        ttk.Label(
+            window, textvariable=self.shutdown_text_var, font=("Microsoft JhengHei UI", 16)
+        ).pack(padx=32, pady=(24, 8))
+        note = "請先儲存其他程式中的工作。"
+        if errors:
+            note += "\n\n部分匯出失敗：\n" + "\n".join(error[:300] for error in errors)
+        ttk.Label(window, text=note, wraplength=420).pack(padx=32, pady=8)
+        ttk.Button(window, text="取消關機", command=self._cancel_shutdown).pack(pady=(8, 24))
+        self._shutdown_tick(datetime.now() + timedelta(seconds=SHUTDOWN_COUNTDOWN_SECONDS))
+        self._center_window(window)
+
+    def _shutdown_tick(self, deadline: datetime) -> None:
+        if self.shutdown_dialog is None:
+            return
+        remaining = math.ceil((deadline - datetime.now()).total_seconds())
+        if remaining > 0:
+            self.shutdown_text_var.set(f"錄影已完成，{remaining} 秒後關機")
+            self.root.after(200, lambda: self._shutdown_tick(deadline))
+            return
+
+        self._close_shutdown_dialog()
+        self._log("執行自動關機。")
+        try:
+            shutdown_windows()
+        except Exception as exc:
+            self._log(f"自動關機失敗：{exc}")
+            messagebox.showerror("自動關機失敗", str(exc))
+
+    def _close_shutdown_dialog(self) -> None:
+        if self.shutdown_dialog is not None:
+            self.shutdown_dialog.destroy()
+            self.shutdown_dialog = None
+        # 必須先解除關機阻擋，否則本程式會擋住自己的關機。
+        self._disable_power_blocker()
+        self.start_button.configure(state="normal")
+
+    def _cancel_shutdown(self) -> None:
+        self._close_shutdown_dialog()
+        self.status_var.set("匯出完成，已取消自動關機")
+        self._log("已取消自動關機。")
+
     def _reset_after_export(self) -> None:
-        self.start_button.configure(text="開始 / 啟用排程", state="normal")
+        self.start_button.configure(text=START_BUTTON_TEXT, state="normal")
         self.stop_button.configure(state="disabled")
         self.stop_requested = False
         self.active_config = None
+        self.scheduled_end = None
         if self.auto_name_var.get():
             self.filename_var.set(default_base_name())
 
@@ -977,15 +1323,17 @@ class RecorderApp:
         if not self.active_config:
             formats = self._selected_formats()
             quality = self.quality_var.get()
+            audio_quality = self.audio_quality_var.get()
             audio_enabled = self.audio_var.get().strip() != NO_AUDIO_LABEL
         else:
             formats = self.active_config["formats"]
             quality = self.active_config["quality"]
-            audio_enabled = bool(self.active_config["audio_device"])
+            audio_quality = self.active_config["audio_quality"]
+            audio_enabled = self.active_config["audio_kind"] != "none"
 
         preset = QUALITY_PRESETS[quality]
-        mp4_kbps = preset["video_kbps"] + (preset["audio_kbps"] if audio_enabled else 0)
-        mp3_kbps = preset["mp3_kbps"] if audio_enabled else 0
+        mp3_kbps = AUDIO_PRESETS[audio_quality]["kbps"] if audio_enabled else 0
+        mp4_kbps = preset["video_kbps"] + mp3_kbps
         srt_bytes_per_second = 45
 
         export_bytes = 0.0
@@ -1002,39 +1350,47 @@ class RecorderApp:
 
         return export_bytes, temp_bytes
 
+    def _update_estimate(self, label: str, seconds: float) -> None:
+        export_bytes, temp_bytes = self._estimate_export_bytes(seconds)
+        text = f"{label}：{format_bytes(export_bytes)}"
+        if temp_bytes:
+            text += f"；暫存錄製檔：約 {format_bytes(temp_bytes)}"
+        quality = self.active_config["quality"] if self.active_config else self.quality_var.get()
+        if quality == BEST_QUALITY:
+            text += "（最佳畫質依畫面內容變動）"
+        self.estimate_var.set(text)
+
     def _ui_tick(self) -> None:
         now = datetime.now()
 
-        if self.waiting_schedule and self.scheduled_start:
-            remaining = max(0.0, (self.scheduled_start - now).total_seconds())
-            self.elapsed_var.set(f"距離開始：{format_duration(remaining)}")
-            self.estimate_var.set("預估匯出大小：0 B")
-            if now >= self.scheduled_start:
-                self._log("排程時間到，開始錄製。")
-                self._start_recording_now()
-
-        elif self.recording and self.record_started_at:
+        if self.recording and self.record_started_at:
             elapsed = (now - self.record_started_at).total_seconds()
-            self.elapsed_var.set(f"錄製時間：{format_duration(elapsed)}")
-            export_bytes, temp_bytes = self._estimate_export_bytes(elapsed)
-            estimate_text = f"預估匯出大小：{format_bytes(export_bytes)}"
-            if temp_bytes:
-                estimate_text += f"；暫存錄製檔：約 {format_bytes(temp_bytes)}"
-            self.estimate_var.set(estimate_text)
+            text = f"錄製時間：{format_duration(elapsed)}"
+            if self.scheduled_end:
+                left = (self.scheduled_end - now).total_seconds()
+                text += f"；剩餘：{format_duration(left)}"
+            self.elapsed_var.set(text)
+            self._update_estimate("預估匯出大小", elapsed)
             if int(elapsed) % 30 == 0:
                 self.power_blocker.pulse()
-            if self.scheduled_end and now >= self.scheduled_end:
-                self._log("已達排程結束時間，自動停止錄製。")
+            # 時長由 FFmpeg 的 -t 精準控制，這裡多留幾秒，只作為保險。
+            end_dt = self.active_config["end_dt"] if self.active_config else None
+            grace = timedelta(0) if self.scheduled_end == end_dt else timedelta(seconds=10)
+            if self.scheduled_end and now >= self.scheduled_end + grace and not self.stop_requested:
+                self._log("已達結束時間，自動停止錄製。")
                 self._stop_recording()
 
-        elif not self.waiting_schedule:
+        elif not self.waiting_schedule and not self.active_config:
             self.elapsed_var.set("錄製時間：00:00:00")
-            export_bytes, temp_bytes = self._estimate_export_bytes(0)
-            estimate_text = f"預估匯出大小：{format_bytes(export_bytes)}"
-            if temp_bytes:
-                estimate_text += f"；暫存錄製檔：約 {format_bytes(temp_bytes)}"
-            self.estimate_var.set(estimate_text)
-            if self.auto_name_var.get() and not self.recording:
+            try:
+                planned = parse_time_parts(*(var.get() for var in self.duration_vars))
+            except ValueError:
+                planned = 0
+            if planned:
+                self._update_estimate(f"錄滿 {format_duration(planned)} 預估大小", planned)
+            else:
+                self._update_estimate("每小時預估大小", 3600)
+            if self.auto_name_var.get():
                 self.filename_var.set(default_base_name())
 
         self.root.after(1000, self._ui_tick)
